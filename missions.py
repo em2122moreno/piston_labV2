@@ -34,12 +34,12 @@ MISSIONS = {
         "pressure", "Mission 1 - Raise the Piston to the Top Stop",
         "A test chamber has a pressure sensor on the upper stop. The piston must travel all the "
         "way up and press against it, and the gas must then be brought to the target pressure.",
-        "Finish with the piston ON the upper stop (V = 0.030 m3) and the pressure at 400 kPa "
+        "Finish with the piston ON the upper stop (V = 0.030 m3) and the pressure at 200 kPa "
         "(+/-5 %).",
         "heat", PistonParams(**HEAT_BASE, schedule=[(2.0, 5.0)]), ("f_applied", "power", "duration"),
         "Stage 1: the piston floats at the load pressure P_eq while the volume triples. "
         "Stage 2: once it sits on the stop, extra heat raises P at constant volume. "
-        "Pick a load with P_eq below 400 kPa, then size the total heat."),
+        "Pick a load with P_eq below 200 kPa, then size the total heat."),
     "heat": Mission(
         "heat", "Mission 2 - Reach the Top Stop and 600 K with Minimum Heat",
         "Warm the air to 600 K with the piston raised onto the upper stop, using as little heat "
@@ -126,9 +126,9 @@ def evaluate(mission: Mission, res):
     info, bd = "", {}
 
     if mission.key == "pressure":
-        P_end = float(res.P[-1]); err = abs(P_end - 400.0) / 400.0
+        P_end = float(res.P[-1]); err = abs(P_end - 200.0) / 200.0
         checks = [("Piston on the upper stop (V = 0.030 m3)", f"V = {res.V[-1]:.4f} m3", _top(res)),
-                  ("Final pressure within 5 % of 400 kPa", f"{P_end:.1f} kPa", err <= 0.05)]
+                  ("Final pressure within 5 % of 200 kPa", f"{P_end:.1f} kPa", err <= 0.05)]
         acc = max(0.0, 1 - err / 0.05)
         bd = {"Target accuracy (60 %)": 60 * acc, "Top stop reached (30 %)": 30.0 * _top(res),
               "Energy balance closes (10 %)": eok}
