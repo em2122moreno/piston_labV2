@@ -63,6 +63,20 @@ CP_AIR = CV_AIR + R_AIR  # kJ/(kg K)  = 1.005, exactly cv + R
 GAMMA = CP_AIR / CV_AIR
 G = 9.81                 # m/s^2
 
+# ---- Selectable ideal gases (constant specific heats near room temperature) --
+# name: (R, cv) in kJ/(kg K);  cp = cv + R
+GASES = {
+    "Air":            (0.2870, 0.7180),
+    "Nitrogen (N2)":  (0.2968, 0.7448),
+    "Helium (He)":    (2.0769, 3.1156),
+    "Argon (Ar)":     (0.2081, 0.3122),
+    "Carbon dioxide (CO2)": (0.1889, 0.6570),
+    "Hydrogen (H2)":  (4.1240, 10.183),
+}
+R_UNIVERSAL = 8.314      # kJ/(kmol K)
+UA_MAX = 0.010           # kW/K  wall conductance of a completely UNinsulated cylinder
+LEAK_MAX_FRAC = 0.5      # a single step never removes more than half of the gas
+
 _TOL = 1e-9              # relative tolerance for "pressure equals band edge"
 T_FLOOR = 50.0           # K, below this the ideal-gas / constant-cv model is invalid
 T_CP_LIMIT = 1000.0      # K, above this constant specific heats become inaccurate
@@ -89,6 +103,13 @@ class PistonParams:
     # Optional linear spring above the piston (k = 0 means no spring)
     k_spring: float = 0.0      # N/m  spring stiffness
     x_spring: float = 0.50     # m    piston height at which the spring starts to push
+    # Real-device effects (defaults = ideal device, i.e. the original model)
+    gas: str = "Air"           # working gas, a key of GASES
+    t_amb: float = 300.0       # K    ambient (surroundings) temperature
+    insulation: float = 1.0    # 0..1 insulation quality: 1 = perfect, 0 = bare metal (UA = UA_MAX)
+    leak: float = 0.0          # (fraction of the gas mass lost per second) per 100 kPa of gauge pressure
+    p_safe: float = 0.0        # kPa  cylinder safety limit (0 = no limit): exceeding it ends the run
+    t_safe: float = 0.0        # K    overheating limit (0 = no limit): exceeding it ends the run
 
     # ---- derived quantities ----
     @property
@@ -96,8 +117,20 @@ class PistonParams:
     @property
     def v_max(self): return self.area * self.x_max
     @property
-    def mass(self):  # kg of air, from the initial state and the ideal gas law
-        return self.p0 * self.v0 / (R_AIR * self.t0)
+    def R(self):     # kJ/(kg K) gas constant of the chosen gas
+        return GASES[self.gas][0]
+    @property
+    def cv(self):    # kJ/(kg K)
+        return GASES[self.gas][1]
+    @property
+    def cp(self):    # kJ/(kg K)
+        return GASES[self.gas][1] + GASES[self.gas][0]
+    @property
+    def ua(self):    # kW/K heat-loss conductance to the surroundings
+        return UA_MAX * (1.0 - self.insulation)
+    @property
+    def mass(self):  # kg of gas, from the initial state and the ideal gas law
+        return self.p0 * self.v0 / (self.R * self.t0)
     @property
     def p_eq(self):  # kPa, floating equilibrium pressure (no friction)
         return self.p_atm + (self.m_piston * G + self.f_applied) / self.area / 1000.0
@@ -134,6 +167,12 @@ def check_params(p: PistonParams):
         errors.append("Friction force and piston mass cannot be negative.")
     if p.k_spring < 0:
         errors.append("Spring stiffness cannot be negative.")
+    if p.gas not in GASES:
+        errors.append(f"Unknown gas '{p.gas}'.")
+    if not (0.0 <= p.insulation <= 1.0):
+        errors.append("Insulation quality must be between 0 and 1.")
+    if p.leak < 0 or p.t_amb <= 0 or p.p_safe < 0 or p.t_safe < 0:
+        errors.append("Leak rate, ambient temperature and safety limits must not be negative.")
     if not errors:
         lo, hi = p.p_dn_at(p.v0), p.p_up_at(p.v0)
         if p.p0 > hi + 1e-9 or p.p0 < lo - 1e-9:
@@ -165,6 +204,13 @@ class Result:
     notes: list = field(default_factory=list)   # warnings, e.g. run stopped early
     kind: str = "heat"            # "heat" (load-driven run) or "poly" (polytropic path)
     n_poly: float = float("nan")  # polytropic exponent when kind == "poly"
+    # ---- real-device bookkeeping (all zero / None for the ideal device) ----
+    m_hist: object = None         # kg gas mass at every sample (falls if the cylinder leaks)
+    Q_heater: object = None       # kJ cumulative heater energy
+    Q_loss: object = None         # kJ cumulative heat lost to the surroundings
+    E_leak: object = None         # kJ cumulative internal energy carried out by leaked gas
+    events: list = field(default_factory=list)   # [(time_s, kind, message)] safety events
+    failed: bool = False          # True if a safety limit ended the run
 
     # ---- diagnostics used for validation and scoring ----
     @property
@@ -172,12 +218,15 @@ class Result:
         """(U - U_init) - (Q - W) in kJ at every sample; should be ~ 0.
         U_init is the state BEFORE any initial piston release, so the release
         work (already inside W) is balanced too."""
-        return (self.U - self.U_init) - (self.Q - self.W)
+        leak = 0.0 if self.E_leak is None else self.E_leak
+        return (self.U - self.U_init) - (self.Q - self.W - leak)
 
     @property
     def gas_law_residual(self):
         """|P V - m R T| / (m R T): checks ideal-gas consistency (mass conservation)."""
-        return np.abs(self.P * self.V - self.mass * R_AIR * self.T) / (self.mass * R_AIR * self.T)
+        m = self.mass if self.m_hist is None else self.m_hist
+        R = self.params.R if hasattr(self.params, "R") else R_AIR
+        return np.abs(self.P * self.V - m * R * self.T) / (m * R * self.T)
 
 
 # ---- Core integration -------------------------------------------------------
@@ -187,6 +236,7 @@ def _release(p: PistonParams, m, T, V):
     pressure P_b). Closed form from the First Law with Q = 0:
         m cv (T2 - T1) = -P_b (V2 - V1),   V2 = m R T2 / P_b
     Returns (T, V, W_kJ)."""
+    R_AIR, CV_AIR, CP_AIR = p.R, p.cv, p.cp      # properties of the chosen gas
     P = m * R_AIR * T / V
     if P > p.p_up * (1 + _TOL) and V < p.v_max * (1 - _TOL):
         Pb = p.p_up
@@ -210,6 +260,7 @@ def _release(p: PistonParams, m, T, V):
 def _advance(p: PistonParams, m, T, V, q):
     """Add heat q (kJ, signed) to the gas, splitting at every regime change.
     Returns (T, V, W_kJ, label_of_last_segment)."""
+    R_AIR, CV_AIR, CP_AIR = p.R, p.cv, p.cp      # properties of the chosen gas
     W = 0.0
     label = "idle"
     for _ in range(10):                        # at most a few segments per step
@@ -286,6 +337,7 @@ def _move_seg(p: PistonParams, m, T, V, q, up, adiabatic=False):
     segment stops there and the unused heat is returned.
     adiabatic=True is the sudden-release case (q = 0, gas not yet at the resisting pressure).
     Returns (T, V, W, q_remaining, label)."""
+    R_AIR, CV_AIR, CP_AIR = p.R, p.cv, p.cp      # properties of the chosen gas
     c = CV_AIR / R_AIR
     a = p.p_up if up else p.p_dn
     Vs, vmax, vmin = p.v_spring, p.v_max, p.v_min
@@ -323,6 +375,7 @@ def _move_seg(p: PistonParams, m, T, V, q, up, adiabatic=False):
 
 def _release_spring(p: PistonParams, m, T, V):
     """Spring version of _release (adiabatic, irreversible move to the resisting pressure)."""
+    R_AIR, CV_AIR, CP_AIR = p.R, p.cv, p.cp      # properties of the chosen gas
     W = 0.0
     for _ in range(4):
         P = m * R_AIR * T / V
@@ -338,6 +391,7 @@ def _release_spring(p: PistonParams, m, T, V):
 
 def _advance_spring(p: PistonParams, m, T, V, q):
     """Spring version of _advance: add heat q, splitting at stops, spring contact and release."""
+    R_AIR, CV_AIR, CP_AIR = p.R, p.cv, p.cp      # properties of the chosen gas
     W, label = 0.0, "idle"
     for _ in range(16):
         if abs(q) < 1e-15:
@@ -380,26 +434,37 @@ def _advance_spring(p: PistonParams, m, T, V, q):
 
 def simulate(p: PistonParams, dt: float = 0.05) -> Result:
     """Run the heat schedule and return the full time history.
-    dt only sets how often results are SAMPLED; the physics is exact per step."""
+    dt only sets how often results are SAMPLED; for the ideal device (no heat loss, no leak) the
+    physics is exact per step. Real-device effects, when switched on, are applied per sample step:
+      * heat loss  Q_loss = UA (T - T_amb) dt   (UA = UA_MAX (1 - insulation)); a predictor-corrector
+        (Heun) step is used, so the error shrinks as dt^2;
+      * leakage    dm = m * leak * (P - P_atm)/100 kPa * dt  whenever P > P_atm. The leaked gas leaves at
+        the cylinder temperature and carries its internal energy cv T dm with it; the energy balance
+        is  Q - W - E_leak = dU  and still closes to round-off;
+      * safety limits end the run at the first sample that exceeds the pressure or temperature limit."""
     errors, _ = check_params(p)
     if errors:
         raise ValueError(" ".join(errors))
 
+    R, CV, CP = p.R, p.cv, p.cp
     m = p.mass
     T, V = p.t0, p.v0
     spring = p.k_spring > 0.0
     advance = _advance_spring if spring else _advance
-    T, V, W0 = (_release_spring if spring else _release)(p, m, T, V)   # initial release
-    U0 = m * CV_AIR * p.t0                     # reference: the user's stated state
+    release = _release_spring if spring else _release
+    T, V, W0 = release(p, m, T, V)             # initial release
+    U0 = m * CV * p.t0                         # reference: the user's stated state
     t_list = [0.0]
-    P_list = [m * R_AIR * T / V]
-    T_list, V_list = [T], [V]
+    P_list = [m * R * T / V]
+    T_list, V_list, m_list = [T], [V], [m]
     Q_c, W_c, F_c = [0.0], [W0], [0.0]
+    Qh_c, Ql_c, El_c = [0.0], [0.0], [0.0]
     qdot_list, labels = [0.0], ["Initial state" if W0 == 0 else "Piston released"]
 
+    UA, leaky = p.ua, p.leak > 0.0
     t = 0.0
-    q_cum, w_cum, f_cum = 0.0, W0, 0.0
-    notes, stop = [], False
+    q_cum, w_cum, f_cum, qh_cum, ql_cum, el_cum = 0.0, W0, 0.0, 0.0, 0.0, 0.0
+    notes, events, stop, failed = [], [], False, False
     for power, duration in p.schedule:
         if stop:
             break
@@ -407,29 +472,63 @@ def simulate(p: PistonParams, dt: float = 0.05) -> Result:
         h = duration / n
         for _ in range(n):
             V_old = V
-            T, V, W, lab = advance(p, m, T, V, power * h)
+            W = 0.0
+            if leaky:                          # gas escapes through the seal while P > P_atm
+                P_now = m * R * T / V
+                frac = min(LEAK_MAX_FRAC, p.leak * max(0.0, P_now - p.p_atm) / 100.0 * h)
+                dm = m * frac
+                el_cum += CV * T * dm
+                m -= dm
+                T, V, w_rel = release(p, m, T, V)      # the piston settles on the lower pressure
+                W += w_rel
+            if UA > 0.0:                       # Heun step for the heat loss
+                q_loss = UA * (T - p.t_amb) * h
+                T1, _, _, _ = advance(p, m, T, V, power * h - q_loss)
+                q_loss = UA * (0.5 * (T + T1) - p.t_amb) * h
+            else:
+                q_loss = 0.0
+            T, V, w_adv, lab = advance(p, m, T, V, power * h - q_loss)
+            W += w_adv
             if T < T_FLOOR:                    # physically invalid: discard step, stop
                 notes.append(
                     f"Run stopped at t = {t:.2f} s: the gas would drop below "
                     f"{T_FLOOR:.0f} K. Reduce the cooling power or duration.")
                 stop = True
                 break
-            q_cum += power * h
+            q_cum += power * h - q_loss
+            qh_cum += power * h
+            ql_cum += q_loss
             w_cum += W
             f_cum += p.f_friction * abs(V - V_old) / p.area / 1000.0  # kJ
             t += h
-            t_list.append(t); T_list.append(T); V_list.append(V)
-            P_list.append(m * R_AIR * T / V)
+            P_new = m * R * T / V
+            t_list.append(t); T_list.append(T); V_list.append(V); m_list.append(m)
+            P_list.append(P_new)
             Q_c.append(q_cum); W_c.append(w_cum); F_c.append(f_cum)
+            Qh_c.append(qh_cum); Ql_c.append(ql_cum); El_c.append(el_cum)
             qdot_list.append(power); labels.append(lab)
+            if p.p_safe > 0 and P_new > p.p_safe:       # consequence: over-pressure
+                events.append((t, "pressure",
+                               f"SAFETY LIMIT EXCEEDED at t = {t:.2f} s: pressure {P_new:.0f} kPa is above "
+                               f"the cylinder limit of {p.p_safe:.0f} kPa. The relief valve opens and the run is aborted."))
+                failed = stop = True
+                break
+            if p.t_safe > 0 and T > p.t_safe:           # consequence: overheating
+                events.append((t, "temperature",
+                               f"OVERHEATING at t = {t:.2f} s: gas temperature {T:.0f} K is above the limit of "
+                               f"{p.t_safe:.0f} K. The seals fail and the run is aborted."))
+                failed = stop = True
+                break
 
-    T_a, V_a = np.array(T_list), np.array(V_list)
-    U_a = m * CV_AIR * T_a
+    T_a, V_a, m_a = np.array(T_list), np.array(V_list), np.array(m_list)
+    U_a = m_a * CV * T_a
     return Result(
-        params=p, mass=m, t=np.array(t_list), P=np.array(P_list), T=T_a, V=V_a,
+        params=p, mass=m_list[0], t=np.array(t_list), P=np.array(P_list), T=T_a, V=V_a,
         x=V_a / p.area, U=U_a, Q=np.array(Q_c), W=np.array(W_c),
         Qdot=np.array(qdot_list), regime=labels, E_fric=np.array(F_c),
-        release_work=W0, U_init=U0, notes=notes)
+        release_work=W0, U_init=U0, notes=notes,
+        m_hist=m_a, Q_heater=np.array(Qh_c), Q_loss=np.array(Ql_c), E_leak=np.array(El_c),
+        events=events, failed=failed)
 
 
 def with_schedule(p: PistonParams, schedule) -> PistonParams:

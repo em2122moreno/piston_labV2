@@ -256,12 +256,98 @@ def check_irrigation():
     return check_irrigation_engine(_row)
 
 
+def check_real_device():
+    """Gas choice, heat loss, leakage and safety limits (the 'real device' extensions)."""
+    from thermo import GASES
+    rows = []
+    # 1. every gas: isobaric W/Q = R/cp and isochoric dT = Q/(m cv), with that gas's own properties
+    worst_w, worst_v = 0.0, 0.0
+    for g, (R, cv) in GASES.items():
+        cp = cv + R
+        p = PistonParams(p0=205.249, t0=300.0, v0=0.02, gas=g, f_applied=5000.0, x_max=1.0, schedule=[(0.5, 2.0)])
+        r = simulate(p, dt=0.1)
+        worst_w = max(worst_w, abs(r.W[-1] / r.Q[-1] - R / cp))
+        q = PistonParams(p0=400.0, t0=300.0, v0=0.02, gas=g, f_applied=20000.0, f_friction=10000.0, schedule=[(0.5, 1.0)])
+        rq = simulate(q, dt=0.1)
+        worst_v = max(worst_v, abs((rq.T[-1] - 300.0) - 0.5 / (q.mass * cv)) / (0.5 / (q.mass * cv)))
+    rows += [_row(f"All {len(GASES)} gases: isobaric W/Q = R/cp (worst error)", worst_w, 0.0, 1e-9, relative=False),
+             _row(f"All {len(GASES)} gases: isochoric dT = Q/(m cv) (worst rel. error)", worst_v, 0.0, 1e-9,
+                  relative=False)]
+    # 2. heat loss on the upper stop vs the exact exponential solution
+    base = PistonParams(p0=300.0, t0=300.0, v0=0.03, area=0.05, x_min=0.2, x_max=0.6, f_applied=5000.0,
+                        insulation=0.5, t_amb=300.0, schedule=[(1.0, 20.0)])
+    r = simulate(base, dt=0.05)
+    m, UA = base.mass, base.ua
+    Tss = 300.0 + 1.0 / UA
+    T_exact = Tss + (300.0 - Tss) * np.exp(-UA * 20.0 / (m * CV_AIR))
+    rows.append(_row("Heat loss (piston on stop): T(20 s) vs exact exponential [K]", float(r.T[-1]), float(T_exact), 1e-4))
+    r2 = simulate(base, dt=0.005)
+    rows.append(_row("Heat loss: result changes little when dt shrinks 10x (rel. diff)", float(r.T[-1]),
+                     float(r2.T[-1]), 1e-5))
+    rows.append(_row("Heat loss: Q_heater - Q_loss = net Q to the gas [kJ]", float(r.Q_heater[-1] - r.Q_loss[-1]),
+                     float(r.Q[-1]), 1e-12, relative=False))
+    # 3. leakage with the piston held: T stays constant, mass follows dm/dt = -lam m (P - Patm)/100
+    lk = PistonParams(p0=600.0, t0=300.0, v0=0.03, area=0.05, x_min=0.2, x_max=0.6, f_applied=5000.0,
+                      leak=0.03, schedule=[(0.0, 2.0)])
+    rl = simulate(lk, dt=0.002)
+    m_, V_, T_ = lk.mass, lk.v0, lk.t0
+    n = 20000; h = 2.0 / n
+    f = lambda mm: -lk.leak * mm * (mm * 0.287 * T_ / V_ - lk.p_atm) / 100.0
+    for _ in range(n):                                    # RK4 reference
+        k1 = f(m_); k2 = f(m_ + h / 2 * k1); k3 = f(m_ + h / 2 * k2); k4 = f(m_ + h * k3)
+        m_ += h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+    rows += [_row("Leak (piston held): gas temperature stays constant [K]", float(rl.T[-1]), 300.0, 1e-9),
+             _row("Leak (piston held): remaining mass vs RK4 reference [kg]", float(rl.m_hist[-1]), float(m_), 2e-3,
+                  "first-order in dt; dt = 0.002 s here")]
+    # 4. energy balance Q - W - E_leak = dU over random real-device runs
+    rng = np.random.default_rng(7)
+    worst, worst_gas = 0.0, 0.0
+    names = list(GASES)
+    for _ in range(200):
+        area = rng.uniform(0.02, 0.1); x_min, x_max = rng.uniform(0.1, 0.3), rng.uniform(0.6, 1.2)
+        q = PistonParams(p0=rng.uniform(80, 500), t0=rng.uniform(250, 600), v0=area * rng.uniform(x_min, x_max),
+                         area=area, x_min=x_min, x_max=x_max, m_piston=rng.uniform(0, 80),
+                         f_applied=rng.uniform(0, 30000), f_friction=rng.uniform(0, 3000),
+                         gas=names[rng.integers(len(names))], t_amb=rng.uniform(250, 350),
+                         insulation=rng.uniform(0, 1), leak=rng.uniform(0, 0.08),
+                         schedule=[(rng.uniform(-3, 5), rng.uniform(1, 8)) for _ in range(3)])
+        rr = simulate(q, dt=0.1)
+        worst = max(worst, float(np.abs(rr.energy_error).max())); worst_gas = max(worst_gas, float(rr.gas_law_residual.max()))
+    rows += [_row("Real device: Q - W - E_leak = dU, worst of 200 random runs (any gas, loss, leak) [kJ]", worst, 0.0, 1e-9,
+                  "closes to round-off", relative=False),
+             _row("Real device: ideal gas PV = mRT with the falling mass, worst residual", worst_gas, 0.0, 1e-12,
+                  relative=False)]
+    # 5. safety limit ends the run at the first sample above the limit
+    sf = PistonParams(p0=450.0, t0=700.0, v0=0.03, area=0.05, x_min=0.2, x_max=0.6, f_applied=5000.0,
+                      p_safe=520.0, schedule=[(1.0, 10.0)])
+    rs = simulate(sf, dt=0.05)
+    rows.append(_row("Safety limit: run aborted with an event when P > 520 kPa", float(rs.failed and len(rs.events) == 1), 1.0, 0.0,
+                     relative=False))
+    rows.append(_row("Safety limit: pressure just before the abort is below the limit [kPa]", float(rs.P[-2] < 520.0 <= rs.P[-1]), 1.0, 0.0,
+                     relative=False))
+    return rows
+
+
+def check_missions():
+    import missions
+    rows = []
+    scores = {}
+    for k in missions.MISSIONS:
+        ev = missions.run_reference(k)
+        scores[k] = (ev["passed"], ev["score"])
+    n_ok = sum(1 for p, _ in scores.values() if p)
+    rows.append(_row(f"Missions: reference solution passes every requirement ({len(scores)} missions)",
+                     float(n_ok), float(len(scores)), 0.0, "min score " + f"{min(s for _, s in scores.values()):.0f}",
+                     relative=False))
+    return rows
+
+
 def run_all():
     rows = []
     for f in (check_energy_and_mass, check_quiz_problem_5, check_quiz_problem_4_pressure,
               check_analytic_processes, check_piston_force_balance,
               check_initial_consistency, check_step_independence,
-              check_spring, check_polytropic, check_irrigation):
+              check_spring, check_polytropic, check_irrigation, check_real_device, check_missions):
         rows += f()
     return rows
 

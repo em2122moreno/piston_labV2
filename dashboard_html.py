@@ -20,7 +20,7 @@ MAX_POINTS = 600
 
 def height_for(n_cases):
     """Iframe height (px) that fits the dashboard for 1 or 2 cases."""
-    return 660 if n_cases == 1 else 1235
+    return 880 if n_cases == 1 else 1440
 
 
 def _pack(tag, res):
@@ -40,6 +40,15 @@ def _pack(tag, res):
         "load": float(p.f_applied), "friction": float(p.f_friction),
         "kspring": float(p.k_spring), "xspring": float(p.x_spring),
         "kind": getattr(res, "kind", "heat"),
+        "gas": getattr(p, "gas", "Air"), "mw": 8.314 / getattr(p, "R", 0.287),
+        "tamb": float(getattr(p, "t_amb", 300.0)), "ins": float(getattr(p, "insulation", 1.0)),
+        "leak": float(getattr(p, "leak", 0.0)),
+        "psafe": float(getattr(p, "p_safe", 0.0)), "tsafe": float(getattr(p, "t_safe", 0.0)),
+        "m": r(res.m_hist if getattr(res, "m_hist", None) is not None else np.full(n, res.mass), 8),
+        "Qh": r(res.Q_heater if getattr(res, "Q_heater", None) is not None else res.Q),
+        "Ql": r(res.Q_loss if getattr(res, "Q_loss", None) is not None else np.zeros(n)),
+        "El": r(res.E_leak if getattr(res, "E_leak", None) is not None else np.zeros(n)),
+        "events": [[round(float(e[0]), 4), e[1], e[2]] for e in getattr(res, "events", [])],
         "nlabel": ("isochoric" if not np.isfinite(getattr(res, "n_poly", float("nan"))) and
                    getattr(res, "kind", "heat") == "poly" else
                    ("n = %.2f" % res.n_poly if getattr(res, "kind", "heat") == "poly" else "")),
@@ -92,6 +101,11 @@ TEMPLATE = r"""<!doctype html>
   .charts { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
   .charts .card { padding:6px; }
   .multi .charts { margin-top:0; }
+  .card { position:relative; }
+  .alert { position:absolute; left:10px; right:10px; top:78px; z-index:5; display:none; padding:7px 10px;
+           border-radius:10px; font-size:12px; line-height:1.35; color:#fee2e2; background:rgba(127,29,29,.88);
+           border:1px solid #ef4444; box-shadow:0 4px 18px rgba(0,0,0,.45); }
+  .hint { font-size:11px; color:var(--mute); margin:2px 4px 0; }
   .legend { display:flex; gap:14px; font-size:12px; color:var(--mute); margin:0 4px 4px; }
   .legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
 </style></head>
@@ -100,6 +114,8 @@ TEMPLATE = r"""<!doctype html>
   <div class="bar">
     <button class="primary" id="play">Pause</button>
     <button id="reset">Reset</button>
+    <button id="stepb" title="Step back (1 % of the run)">◀ Step</button>
+    <button id="stepf" title="Step forward (1 % of the run)">Step ▶</button>
     <input type="range" id="scrub" min="0" max="1000" value="0">
     <span class="time" id="time">t = 0.00 s</span>
     <select id="speed" title="Playback speed">
@@ -184,7 +200,7 @@ cases.forEach((c, ci) => {
   const card = document.createElement("div"); card.className = "card";
   card.innerHTML = `
     <div class="head">
-      <span class="chip" style="background:${c.color}">${multi ? "Case " + c.tag : "Piston-cylinder"}</span>
+      <span class="chip" style="background:${c.color}">${multi ? "Case " + c.tag : "Piston-cylinder"}${c.gas && c.gas !== "Air" ? " · " + c.gas : ""}</span>
       <span class="pill" id="pill${ci}"></span>
     </div>
     <div class="stats">
@@ -192,14 +208,21 @@ cases.forEach((c, ci) => {
       <div class="stat"><div class="k">Temperature</div><div class="v"><span id="sT${ci}"></span><span class="u">K</span></div></div>
       <div class="stat"><div class="k">Volume</div><div class="v"><span id="sV${ci}"></span><span class="u">m³</span></div></div>
     </div>
-    <canvas id="pis${ci}" style="height:${multi ? 330 : 330}px"></canvas>
-    <canvas id="en${ci}" style="height:112px;margin-top:8px"></canvas>`;
+    <div class="alert" id="al${ci}"></div>
+    <canvas id="pis${ci}" style="height:330px;cursor:grab;touch-action:none"></canvas>
+    <div class="hint">Drag the piston up or down to scrub through the run.</div>
+    <canvas id="en${ci}" style="height:112px;margin-top:6px"></canvas>
+    <canvas id="fl${ci}" style="height:196px;margin-top:6px"></canvas>`;
   casesEl.appendChild(card);
   c.particles = Array.from({ length: 46 }, () => ({
     u: Math.random(), v: Math.random(), a: Math.random() * 6.283, s: 0.6 + Math.random() * 0.8 }));
   c.qref = Math.max(1e-9, ...c.qdot.map(Math.abs));
+  c.lref = 1e-9;                                              // largest heat-loss rate (kW) in the run
+  for (let i = 0; i + 1 < c.t.length; i++) { const d = c.t[i + 1] - c.t[i]; if (d > 1e-12) c.lref = Math.max(c.lref, Math.abs(c.Ql[i + 1] - c.Ql[i]) / d); }
+  c.geo = null;
   c.rg = (() => { let m = 1e-9; for (let i = 0; i < c.t.length; i++)
       m = Math.max(m, Math.abs(c.Q[i]), Math.abs(c.W[i]), Math.abs(c.U[i] - c.Uinit)); return m; })();
+  c.m0 = c.m[0];
 });
 
 const CHARTS = [
@@ -210,7 +233,7 @@ const CHARTS = [
 ];
 CHARTS.forEach(ch => {
   const card = document.createElement("div"); card.className = "card";
-  card.innerHTML = `<canvas id="ch${ch.id}" style="height:${multi ? 250 : 255}px;cursor:${ch.x === "t" ? "ew-resize" : "default"}"></canvas>`;
+  card.innerHTML = `<canvas id="ch${ch.id}" style="height:${multi ? 250 : 345}px;cursor:${ch.x === "t" ? "ew-resize" : "default"}"></canvas>`;
   chartsEl.appendChild(card);
   ch.cv = card.firstChild;
   ch.xr = ch.x === "t" ? [0, Ttotal] : rangeOf(cases.map(c => c.V));
@@ -234,7 +257,10 @@ function locate(c, t) {
 function at(c, key, loc) { const a = c[key]; return a[loc.i] + (a[loc.i + 1] - a[loc.i]) * loc.f; }
 function state(c, t) {
   const tt = Math.min(t, c.t[c.t.length - 1]), loc = locate(c, tt), s = { loc, t: tt };
-  for (const k of ["P","T","V","x","U","Q","W","qdot"]) s[k] = at(c, k, loc);
+  for (const k of ["P","T","V","x","U","Q","W","qdot","m","Qh","Ql","El"]) s[k] = at(c, k, loc);
+  const dd = c.t[loc.i + 1] - c.t[loc.i];
+  s.lossRate = dd > 1e-12 ? (c.Ql[loc.i + 1] - c.Ql[loc.i]) / dd : 0;
+  s.leakRate = dd > 1e-12 ? (c.m[loc.i] - c.m[loc.i + 1]) / dd / c.m0 : 0;
   s.reg = c.regNames[c.reg[loc.f > 0.999 ? Math.min(loc.i + 1, c.reg.length - 1) : loc.i]];
   return s;
 }
@@ -249,6 +275,16 @@ function drawPiston(c, ci, s, dt, now) {
   const yOf = x => base - x * scale;
   const pth = 14, pistonY = yOf(s.x) - pth;
   const col = tempRGB(s.T);
+  c.geo = { base, scale, pistonY, pth, cx, iw };
+  const failedNow = c.events.length > 0 && s.t >= c.events[0][0] - 1e-9;
+
+  // insulation jacket (thicker = better insulated) around the cylinder
+  if (c.ins > 0.02) {
+    const jt = 3 + 9 * c.ins;
+    g.fillStyle = "rgba(214,185,140,.55)";
+    g.fillRect(L - 2.5 - jt, cylTop - 8, jt, base - cylTop + 10); g.fillRect(R + 2.5, cylTop - 8, jt, base - cylTop + 10);
+    g.fillRect(L - 2.5 - jt, base + 2.5, iw + 5 + 2 * jt, jt * 0.7);
+  }
 
   // soft floor shadow
   const sh = g.createRadialGradient(cx, base + 6, 4, cx, base + 6, iw * 0.9);
@@ -265,9 +301,11 @@ function drawPiston(c, ci, s, dt, now) {
   g.restore();
 
   // molecules: speed grows with sqrt(T)
-  const bw = iw - 4, bh = Math.max(4, base - gasTop), vscale = Math.sqrt(s.T / 300);
+  const bw = iw - 4, bh = Math.max(4, base - gasTop), vscale = Math.sqrt(s.T / 300 * 28.97 / c.mw);
+  const nShow = Math.max(3, Math.round(c.particles.length * s.m / c.m0));
   g.save(); g.beginPath(); g.rect(L + 2, gasTop, bw, bh); g.clip();
-  for (const q of c.particles) {
+  for (let qi = 0; qi < nShow; qi++) {
+    const q = c.particles[qi];
     q.a += (Math.random() - 0.5) * 2.2 * dt;
     q.u += Math.cos(q.a) * q.s * 62 * vscale * dt / bw;
     q.v += Math.sin(q.a) * q.s * 62 * vscale * dt / bh;
@@ -330,6 +368,41 @@ function drawPiston(c, ci, s, dt, now) {
   }
   if (c.friction > 0) { g.fillStyle = "#94a3b8"; g.fillText(`friction ${Math.round(c.friction).toLocaleString()} N`, cx, labY - 13 < 10 ? h - 6 : labY - 13); }
 
+  // leak: gas puffs escaping through a port in the wall
+  if (c.leak > 0) {
+    const leaking = s.leakRate > 1e-6;
+    g.fillStyle = "#a78bfa"; g.fillRect(R - 1, gasTop + 8, 7, 6);
+    if (leaking) for (let k = 0; k < 5; k++) {
+      const ph = ((now / 520) + k / 5) % 1;
+      g.fillStyle = `rgba(196,181,253,${0.9 * (1 - ph)})`;
+      g.beginPath(); g.arc(R + 10 + ph * 34, gasTop + 11 - ph * 9 + Math.sin(now / 90 + k) * 1.5, 2.4 + ph * 2.2, 0, 6.283); g.fill();
+    }
+    g.fillStyle = "#c4b5fd"; g.font = "10.5px system-ui"; g.textAlign = "left";
+    g.fillText(`leak ${(100 * s.leakRate).toFixed(1)} %/s`, R + 12, gasTop + 32);
+  }
+  // heat lost through the walls: orange arrows pointing away from the cylinder
+  if (s.lossRate > 1e-9) {
+    const k = clamp(s.lossRate / c.lref, 0.15, 1), len = 10 + 22 * k;
+    g.strokeStyle = "rgba(251,146,60,.95)"; g.fillStyle = "rgba(251,146,60,.95)"; g.lineWidth = 2;
+    const jt = 3 + 9 * c.ins;
+    for (const side of [-1, 1]) for (let j = 0; j < 3; j++) {
+      const y = gasTop + (base - gasTop) * (0.2 + 0.3 * j), x0 = side < 0 ? L - 6 - jt : R + 6 + jt, ph = ((now / 700) + j / 3) % 1;
+      const xa = x0 + side * ph * 8, xb = xa + side * len;
+      g.globalAlpha = 1 - 0.6 * ph;
+      g.beginPath(); g.moveTo(xa, y); g.lineTo(xb, y); g.stroke();
+      g.beginPath(); g.moveTo(xb, y); g.lineTo(xb - side * 6, y - 4); g.lineTo(xb - side * 6, y + 4); g.closePath(); g.fill();
+      g.globalAlpha = 1;
+    }
+    g.fillStyle = "#fdba74"; g.font = "10.5px system-ui"; g.textAlign = "left";
+    g.fillText(`heat lost ${fmt(s.lossRate, 2)} kW`, 4, 14);
+  }
+  if (c.ins < 0.999 || c.tamb !== 300) { g.fillStyle = "#94a3b8"; g.font = "10.5px system-ui"; g.textAlign = "left";
+    g.fillText(`insulation ${Math.round(c.ins * 100)} %  |  ambient ${Math.round(c.tamb)} K`, 4, h - 16); }
+  if (failedNow) {                                         // red flash: a safety limit was exceeded
+    const fl = 0.35 + 0.25 * Math.sin(now / 110);
+    g.strokeStyle = `rgba(239,68,68,${fl + 0.35})`; g.lineWidth = 4; g.strokeRect(2, 2, w - 4, h - 4);
+  }
+
   // heat source: flames (heating) or snowflakes (cooling)
   const q = s.qdot, inten = clamp(Math.abs(q) / c.qref, 0, 1);
   if (Math.abs(q) > 1e-9) {
@@ -381,8 +454,59 @@ function drawEnergy(c, ci, s) {
   g.strokeStyle = "rgba(255,255,255,.35)"; g.lineWidth = 1;
   g.beginPath(); g.moveTo(zero, 8); g.lineTo(zero, 12 + 3 * 25 - 6); g.stroke();
   g.fillStyle = "#8d9ab3"; g.textAlign = "left"; g.font = "11px system-ui";
-  const resid = s.Q - s.W - (s.U - c.Uinit);
-  g.fillText(`kJ  |  Q − W − ΔU = ${resid.toExponential(1)} kJ   (max over run ${c.maxErr.toExponential(1)})`, 2, h - 8);
+  const j = s.loc.f > 0.5 ? Math.min(s.loc.i + 1, c.t.length - 1) : s.loc.i;     // nearest stored sample
+  const resid = c.Q[j] - c.W[j] - c.El[j] - (c.U[j] - c.Uinit);
+  g.fillText(`kJ  |  Q − W${c.leak > 0 ? " − E_leak" : ""} − ΔU = ${resid.toExponential(1)} kJ   (max over run ${c.maxErr.toExponential(1)})`, 2, h - 8);
+}
+
+// ---------------------------------------------------------------- energy-flow (Sankey) diagram
+function drawFlow(c, ci, s) {
+  const cv = $("fl" + ci), g = cv._g, w = cv._w, h = cv._h;
+  g.clearRect(0, 0, w, h);
+  const dU = s.U - c.Uinit;
+  const items = [   // [name if the value enters the gas, name if it leaves, signed value entering, colour]
+    ["Heat in (heater)", "Heat removed (cooling)", s.Qh, "#f87171"],
+    ["Heat gained from ambient", "Lost to ambient", -s.Ql, "#fb923c"],
+    ["Work done ON gas", "Work done BY gas", -s.W, "#34d399"],
+    ["Internal energy released", "Internal energy stored", -dU, "#60a5fa"],
+    ["", "Carried out by leaked gas", -s.El, "#a78bfa"]];
+  const src = [], snk = [];
+  for (const [pn, nn, v, col] of items) { if (v > 1e-7) src.push({ n: pn, v, col }); else if (v < -1e-7) snk.push({ n: nn, v: -v, col }); }
+  g.font = "600 12px system-ui"; g.fillStyle = "#e6eaf2"; g.textAlign = "left"; g.textBaseline = "alphabetic";
+  g.fillText("Energy flow so far [kJ]", 2, 13);
+  const tot = Math.max(src.reduce((a, b) => a + b.v, 0), snk.reduce((a, b) => a + b.v, 0));
+  if (tot < 1e-6 || !src.length || !snk.length) {
+    g.fillStyle = "#8d9ab3"; g.font = "11.5px system-ui"; g.fillText("No energy has flowed yet. Press play.", 2, h / 2); return; }
+  const top = 24, bot = h - 6, gap = 7, n = Math.max(src.length, snk.length);
+  const sc = (bot - top - (n - 1) * gap) / tot;
+  const xL = Math.min(125, w * 0.30), xR = w - Math.min(168, w * 0.43), nw = 11;
+  let y = top; src.forEach(o => { o.y0 = y; o.h = o.v * sc; y += o.h + gap; o.cur = o.y0; });
+  y = top; snk.forEach(o => { o.y0 = y; o.h = o.v * sc; y += o.h + gap; o.cur = o.y0; });
+  const sumS = src.reduce((a, b) => a + b.v, 0), sumK = snk.reduce((a, b) => a + b.v, 0);
+  for (const a of src) for (const b of snk) {
+    const fh = a.h * (b.v / sumK), fh2 = b.h * (a.v / sumS);          // ribbon thickness at each end
+    const ya = a.cur, yb = b.cur; a.cur += fh; b.cur += fh2;
+    const x1 = xL + nw, x2 = xR, mx = (x1 + x2) / 2;
+    const rg = g.createLinearGradient(x1, 0, x2, 0);
+    rg.addColorStop(0, a.col + "99"); rg.addColorStop(1, b.col + "99");
+    g.fillStyle = rg; g.beginPath(); g.moveTo(x1, ya);
+    g.bezierCurveTo(mx, ya, mx, yb, x2, yb); g.lineTo(x2, yb + fh2);
+    g.bezierCurveTo(mx, yb + fh2, mx, ya + fh, x1, ya + fh); g.closePath(); g.fill();
+  }
+  g.font = "10.5px system-ui";
+  for (const a of src) {
+    g.fillStyle = a.col; g.fillRect(xL, a.y0, nw, Math.max(2, a.h));
+    g.fillStyle = "#cbd5e1"; g.textAlign = "right"; g.textBaseline = "middle";
+    g.fillText(a.n, xL - 5, a.y0 + Math.max(2, a.h) / 2 - 6); g.fillStyle = "#fff"; g.font = "600 11px system-ui";
+    g.fillText(fmt(a.v, 2), xL - 5, a.y0 + Math.max(2, a.h) / 2 + 6); g.font = "10.5px system-ui";
+  }
+  for (const b of snk) {
+    g.fillStyle = b.col; g.fillRect(xR, b.y0, nw, Math.max(2, b.h));
+    g.fillStyle = "#cbd5e1"; g.textAlign = "left"; g.textBaseline = "middle";
+    g.fillText(b.n, xR + nw + 5, b.y0 + Math.max(2, b.h) / 2 - 6); g.fillStyle = "#fff"; g.font = "600 11px system-ui";
+    g.fillText(fmt(b.v, 2), xR + nw + 5, b.y0 + Math.max(2, b.h) / 2 + 6); g.font = "10.5px system-ui";
+  }
+  g.textBaseline = "alphabetic";
 }
 
 // ---------------------------------------------------------------- line charts
@@ -412,6 +536,15 @@ function drawChart(ch, states, tNow) {
     g.setLineDash([]);
   }
 
+  if (ch.y === "P" || ch.y === "T") {                         // cylinder safety limits
+    const lim = Math.max(...cases.map(c => ch.y === "P" ? c.psafe : c.tsafe));
+    if (lim > 0 && lim > ch.yr[0] && lim < ch.yr[1]) {
+      g.setLineDash([6, 4]); g.strokeStyle = "rgba(239,68,68,.85)"; g.lineWidth = 1.4;
+      g.beginPath(); g.moveTo(PAD.l, Y(lim)); g.lineTo(w - PAD.r, Y(lim)); g.stroke(); g.setLineDash([]);
+      g.fillStyle = "rgba(252,165,165,.95)"; g.font = "10.5px system-ui"; g.textAlign = "right"; g.textBaseline = "bottom";
+      g.fillText("safety limit " + Math.round(lim), w - PAD.r - 2, Y(lim) - 2);
+    }
+  }
   cases.forEach((c, ci) => {
     const color = multi ? c.color : ch.col, s = states[ci], xs = c[ch.x], ys = c[ch.y];
     // faint full run
@@ -449,13 +582,15 @@ function updateStats(ci, s) {
   $("sV" + ci).textContent = fmt(s.V, 4);
   const pill = $("pill" + ci);
   pill.textContent = s.reg; pill.style.color = regColor(s.reg);
+  const ev = cases[ci].events.filter(e => s.t >= e[0] - 1e-9), al = $("al" + ci);
+  if (ev.length) { al.style.display = "block"; al.textContent = "⚠ " + ev[0][2]; } else al.style.display = "none";
 }
 function render(now, dt) {
   const tNow = p * Ttotal;
   const states = cases.map(c => state(c, tNow));
   cases.forEach((c, ci) => {
     drawPiston(c, ci, states[ci], dt, now);
-    if (dirty) { drawEnergy(c, ci, states[ci]); updateStats(ci, states[ci]); }
+    if (dirty) { drawEnergy(c, ci, states[ci]); drawFlow(c, ci, states[ci]); updateStats(ci, states[ci]); }
   });
   if (dirty) {
     CHARTS.forEach(ch => drawChart(ch, states, tNow));
@@ -480,6 +615,23 @@ $("play").onclick = () => { if (!playing && p >= 1) p = 0; playing = !playing; d
 $("reset").onclick = () => { p = 0; playing = false; dirty = true; };
 $("scrub").oninput = e => { p = e.target.value / 1000; playing = false; dirty = true; };
 $("speed").onchange = e => { speed = parseFloat(e.target.value); };
+$("stepf").onclick = () => { p = clamp(p + 0.01, 0, 1); playing = false; dirty = true; };
+$("stepb").onclick = () => { p = clamp(p - 0.01, 0, 1); playing = false; dirty = true; };
+cases.forEach((c, ci) => {                                            // drag the piston to scrub the run
+  const cv = $("pis" + ci); let down = false;
+  const scrubTo = e => {
+    if (!c.geo) return;
+    const r = cv.getBoundingClientRect(), y = e.clientY - r.top;
+    const target = (c.geo.base - (y + c.geo.pth)) / c.geo.scale;           // piston height under the pointer
+    let best = 0, bd = 1e99; const tp = p * Ttotal;
+    for (let i = 0; i < c.t.length; i++) {
+      const d = Math.abs(c.x[i] - target) + 1e-6 * Math.abs(c.t[i] - tp);
+      if (d < bd) { bd = d; best = i; } }
+    p = clamp(c.t[best] / Ttotal, 0, 1); playing = false; dirty = true; };
+  cv.addEventListener("pointerdown", e => { down = true; cv.style.cursor = "grabbing"; cv.setPointerCapture(e.pointerId); scrubTo(e); });
+  cv.addEventListener("pointermove", e => { if (down) scrubTo(e); });
+  cv.addEventListener("pointerup", () => { down = false; cv.style.cursor = "grab"; });
+});
 CHARTS.filter(ch => ch.x === "t").forEach(ch => {                     // click/drag a time chart to scrub
   const seek = e => {
     const r = ch.cv.getBoundingClientRect();

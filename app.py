@@ -15,7 +15,7 @@ Architecture (as required by the project handout):
 import streamlit as st
 import streamlit.components.v1 as components
 
-from thermo import PistonParams, simulate, check_params, R_AIR, CV_AIR, CP_AIR, T_CP_LIMIT
+from thermo import PistonParams, simulate, check_params, R_AIR, CV_AIR, CP_AIR, T_CP_LIMIT, GASES, UA_MAX
 import numpy as np
 import dashboard_html
 import irrigation
@@ -60,7 +60,7 @@ def param_inputs(prefix, d: PistonParams):
     with st.expander("Loading on the piston", expanded=True):
         p_atm = st.number_input("Atmospheric pressure [kPa]", 0.0, 500.0, d.p_atm, 1.0, key=f"{prefix}_patm")
         m_pis = st.number_input("Piston mass [kg]", 0.0, 500.0, d.m_piston, 5.0, key=f"{prefix}_mp")
-        f_app = st.number_input("Applied downward load [N]", 0.0, 100000.0, d.f_applied, 500.0, key=f"{prefix}_fapp")
+        f_app = st.number_input("Applied downward load: weights on the piston [N]", 0.0, 100000.0, d.f_applied, 500.0, key=f"{prefix}_fapp")
         f_fr = st.number_input("Piston friction force [N]", 0.0, 20000.0, d.f_friction, 50.0, key=f"{prefix}_ffr")
     with st.expander("Spring above the piston (optional)", expanded=d.k_spring > 0):
         use_sp = st.checkbox("Add a linear spring", value=d.k_spring > 0, key=f"{prefix}_usesp")
@@ -71,9 +71,26 @@ def param_inputs(prefix, d: PistonParams):
         if use_sp:
             st.caption("Above that height the spring adds k·(x − x_s)/A to the resisting pressure.")
     k_sp = k_sp if use_sp else 0.0
+    with st.expander("Working gas, insulation and leakage", expanded=False):
+        gas = st.selectbox("Working gas", list(GASES), index=list(GASES).index(d.gas), key=f"{prefix}_gas")
+        t_amb = st.number_input("Ambient temperature [K]", 200.0, 400.0, float(d.t_amb), 5.0, key=f"{prefix}_tamb")
+        ins = st.slider("Insulation quality [%] (100 = perfect, 0 = bare metal)", 0, 100,
+                        int(round(d.insulation * 100)), 5, key=f"{prefix}_ins")
+        leak = st.slider("Seal leakage [% of the gas lost per second, per 100 kPa gauge]", 0.0, 10.0,
+                         float(d.leak * 100), 0.5, key=f"{prefix}_leak")
+        st.caption(f"Heat loss = UA·(T − T_ambient) with UA = {UA_MAX * (1 - ins / 100):.4f} kW/K. "
+                   "Leaked gas carries its internal energy out of the cylinder.")
+    with st.expander("Safety limits (consequences)", expanded=False):
+        use_lim = st.checkbox("Enable cylinder safety limits", value=d.p_safe > 0, key=f"{prefix}_uselim")
+        p_safe = st.number_input("Maximum safe pressure [kPa]", 100.0, 20000.0, float(d.p_safe or 1500.0), 50.0,
+                                 key=f"{prefix}_psafe", disabled=not use_lim)
+        t_safe = st.number_input("Maximum safe gas temperature [K]", 300.0, 3000.0, float(d.t_safe or 1200.0), 50.0,
+                                 key=f"{prefix}_tsafe", disabled=not use_lim)
+        st.caption("If a limit is exceeded the relief valve opens (pressure) or the seals fail "
+                   "(temperature) and the run is aborted.")
     probe = PistonParams(area=area, x_min=x_min, x_max=x_max, p_atm=p_atm, m_piston=m_pis,
                          f_applied=f_app, f_friction=f_fr, k_spring=k_sp, x_spring=x_sp)
-    with st.expander("Initial state of the air", expanded=True):
+    with st.expander("Initial state of the gas", expanded=True):
         t0 = st.number_input("Initial temperature [K]", 100.0, 1500.0, d.t0, 10.0, key=f"{prefix}_t0")
         x0 = st.number_input("Initial piston height [m]", 0.01, 10.0, d.v0 / d.area, 0.05, key=f"{prefix}_x0")
         if st.checkbox("Start in equilibrium with the load", value=False, key=f"{prefix}_eq"):
@@ -86,17 +103,19 @@ def param_inputs(prefix, d: PistonParams):
         for k in range(3):
             c1, c2 = st.columns(2)
             default_p, default_d = (d.schedule[k] if k < len(d.schedule) else (0.0, 0.0))
-            pw = c1.number_input(f"Phase {k+1} power [kW]", -20.0, 20.0, float(default_p), 0.5, key=f"{prefix}_pw{k}")
+            pw = c1.number_input(f"Phase {k+1} power [kW] (negative = cooling)", -20.0, 20.0, float(default_p), 0.5, key=f"{prefix}_pw{k}")
             du = c2.number_input(f"Phase {k+1} time [s]", 0.0, 600.0, float(default_d), 0.5, key=f"{prefix}_du{k}")
             if du > 0:
                 sched.append((pw, du))
     return PistonParams(p0=p0, t0=t0, v0=area * x0, area=area, x_min=x_min, x_max=x_max,
                         p_atm=p_atm, m_piston=m_pis, f_applied=f_app, f_friction=f_fr,
-                        k_spring=k_sp, x_spring=x_sp, schedule=sched or [(0.0, 1.0)])
+                        k_spring=k_sp, x_spring=x_sp, gas=gas, t_amb=t_amb, insulation=ins / 100.0,
+                        leak=leak / 100.0, p_safe=p_safe if use_lim else 0.0, t_safe=t_safe if use_lim else 0.0,
+                        schedule=sched or [(0.0, 1.0)])
 
 
 def operating_warnings(res, p_limit=None):
-    out = list(res.notes)
+    out = list(res.notes) + [f"🚨 {e[2]}" for e in getattr(res, "events", [])]
     if res.T.max() > T_CP_LIMIT:
         out.append(f"Peak temperature {res.T.max():.0f} K exceeds {T_CP_LIMIT:.0f} K: the constant "
                    "specific-heat assumption becomes inaccurate.")
@@ -109,10 +128,13 @@ def summary_rows(res):
     return {
         "Final pressure [kPa]": res.P[-1], "Final temperature [K]": res.T[-1],
         "Final volume [m³]": res.V[-1], "Peak pressure [kPa]": res.P.max(),
-        "Peak temperature [K]": res.T.max(), "Heat added Q [kJ]": res.Q[-1],
+        "Peak temperature [K]": res.T.max(), "Heater energy [kJ]": res.Q_heater[-1],
+        "Heat lost to ambient [kJ]": res.Q_loss[-1], "Net heat added to gas Q [kJ]": res.Q[-1],
         "Boundary work W [kJ]": res.W[-1], "ΔU [kJ]": res.U[-1] - res.U_init,
         "Friction heat dissipated [kJ]": res.E_fric[-1],
-        "W / Q": (res.W[-1] / res.Q[-1]) if abs(res.Q[-1]) > 1e-12 else float("nan"),
+        "Gas lost through the leak [%]": 100.0 * (1.0 - res.m_hist[-1] / res.m_hist[0]),
+        "Energy carried out by leaked gas [kJ]": res.E_leak[-1],
+        "W / Q (net heat)": (res.W[-1] / res.Q[-1]) if abs(res.Q[-1]) > 1e-12 else float("nan"),
         "Max |energy balance error| [kJ]": float(abs(res.energy_error).max()),
     }
 
@@ -130,15 +152,16 @@ def page_menu():
     st.title("🧪 Piston Lab")
     st.subheader("A virtual thermodynamics laboratory: closed-system piston-cylinder")
     st.write(
-        "A fixed mass of air sits under a loaded piston with mechanical stops, friction and an optional "
-        "spring. Heat it, cool it, change the load, and watch pressure, temperature, volume, work and "
-        "energy respond. The simulation is the engine, the interface is the laboratory, and the "
+        "A fixed mass of gas sits under a loaded piston with mechanical stops, friction and an optional "
+        "spring. Choose the gas, the insulation and the leak rate, heat it, cool it, change the load, "
+        "and watch pressure, temperature, volume, work and energy flow respond. Exceed a safety limit "
+        "and the run is aborted. The simulation is the engine, the interface is the laboratory, and the "
         "missions are the game.")
     c1, c2, c3 = st.columns(3)
     with c1:
         st.markdown("### 🎯 Mission Mode")
-        st.write("Six engineering challenges: top-stop runs, a spring, a polytropic process, and a "
-                 "solar irrigator, scored on engineering criteria.")
+        st.write("Nine missions with time limits, medals and emergencies (stuck heater, damaged "
+                 "insulation, leaking seal), scored on engineering criteria.")
         st.button("Start missions", on_click=go, args=("Mission Mode",), use_container_width=True)
     with c2:
         st.markdown("### 🔧 Free Play")
@@ -172,9 +195,8 @@ def page_free_play():
     st.header("🔧 Free Play")
     left, right = st.columns([1, 3])
     with left:
-        base = PistonParams(p0=200.0, t0=300.0, v0=0.02, schedule=[(2.0, 10.0)])
+        base = PistonParams(p0=200.0, t0=300.0, v0=0.02, schedule=[(2.0, 10.0)], p_safe=1500.0, t_safe=1200.0)
         p = param_inputs("fp", base)
-        p_limit = st.number_input("Vessel pressure rating [kPa] (warning only)", 50.0, 20000.0, 600.0, 50.0, key="fp_plim")
     with right:
         errors, warns = check_params(p)
         if errors:
@@ -184,14 +206,39 @@ def page_free_play():
         for w in warns:
             st.warning(w)
         res = simulate(p, dt=sample_dt(p))
-        for w in operating_warnings(res, p_limit):
+        for w in operating_warnings(res):
             st.warning(w)
         show_dashboard(("A", res))
         st.subheader("Run summary")
         st.dataframe([{"Quantity": k, "Value": float(v)} for k, v in summary_rows(res).items()],
                      hide_index=True, use_container_width=True)
-        st.caption(f"Mass of air: {res.mass:.4f} kg  |  load pressure P_eq = {p.p_eq:.1f} kPa  |  "
+        st.caption(f"Mass of {p.gas}: {res.mass:.4f} kg  |  load pressure P_eq = {p.p_eq:.1f} kPa  |  "
                    f"release band {p.p_dn:.1f}–{p.p_up:.1f} kPa")
+
+
+def _medal(ev):
+    """Reward tier from the engineering score (only if every requirement was met)."""
+    if not ev["passed"]:
+        return "no medal yet (requirements not met)"
+    s = ev["score"]
+    return "🥇 Gold (score ≥ 90)" if s >= 90 else "🥈 Silver (score ≥ 75)" if s >= 75 else "🥉 Bronze (mission complete)"
+
+
+def _record(key, ev):
+    """Remember the best result per mission for the sidebar progress panel."""
+    best = st.session_state.setdefault("best", {})
+    best[key] = max(best.get(key, 0.0), ev["score"] if ev["passed"] else 0.0)
+
+
+def _sidebar_progress():
+    best = st.session_state.get("best", {})
+    st.sidebar.divider()
+    st.sidebar.subheader("🏅 Mission rewards")
+    for k, Mi in missions.MISSIONS.items():
+        s = best.get(k)
+        medal = "–" if not s else ("🥇" if s >= 90 else "🥈" if s >= 75 else "🥉")
+        st.sidebar.write(f"{medal}  {Mi.title.split(' - ')[0]}" + (f": {s:.0f}" if s else ""))
+    st.sidebar.caption(f"Lab credits (sum of best scores): {sum(best.values()):.0f}")
 
 
 def _feedback(ev, warn_res=None):
@@ -207,6 +254,7 @@ def _feedback(ev, warn_res=None):
     with cols[1]:
         st.metric("Engineering score", f"{ev['score']:.0f} / 100",
                   "MISSION COMPLETE" if ev["passed"] else "requirements not met")
+        st.markdown(f"**Reward: {_medal(ev)}**")
         st.caption("Score = target accuracy / efficiency vs theoretical limit + limits met + "
                    f"energy balance closes (error {ev['energy_error']:.0e} kJ). Capped below 50 if a "
                    "requirement fails.")
@@ -222,6 +270,8 @@ def page_missions():
     M = missions.MISSIONS[key]
     st.info(M.story)
     st.markdown(f"**Objective:** {M.objective}")
+    if M.tlimit:
+        st.markdown(f"**⏱ Time limit:** {M.tlimit:.0f} s of simulated time" + ("  |  🚨 EMERGENCY mission" if M.emergency else ""))
     with st.expander("Need a hint?"):
         st.write(M.hint)
     left, right = st.columns([1, 3])
@@ -230,16 +280,23 @@ def page_missions():
             st.markdown("**Your controls**")
             k = None
             if M.kind == "heat":
-                f = st.slider("Load on the piston [N]", 0, 30000, int(M.base.f_applied), 250, key=f"m_{key}_f")
+                f = (st.slider("Load on the piston [N]", 0, 30000, int(M.base.f_applied), 250, key=f"m_{key}_f")
+                 if "f_applied" in M.controls else None)
             else:
                 f = None
                 k = st.slider("Spring stiffness k [N/m]", 2000, 60000, int(M.base.k_spring), 1000, key=f"m_{key}_k")
             pw0, du0 = M.base.schedule[0]
-            pw = st.slider("Heating power [kW] (negative = cooling)", -5.0, 5.0, float(pw0), 0.5, key=f"m_{key}_pw")
-            du = st.slider("Heating time [s]", 0.5, 40.0, float(du0), 0.05, key=f"m_{key}_du")
+            if M.pw_default is not None:
+                pw0, du0 = M.pw_default, M.du_default
+            pw = st.slider(M.pw_label, float(M.pw_range[0]), float(M.pw_range[1]), float(pw0), M.pw_step, key=f"m_{key}_pw")
+            du = st.slider("Time [s]", float(M.du_range[0]), float(M.du_range[1]), float(du0), M.du_step, key=f"m_{key}_du")
             pb = missions.build_params(M, f, pw, du, k)
-            st.caption(f"Air mass {pb.mass:.4f} kg | start: {pb.v0 / pb.area:.2f} m height, "
+            st.caption(f"{pb.gas} mass {pb.mass:.4f} kg | start: {pb.v0 / pb.area:.2f} m height, "
                        f"{pb.p0:.0f} kPa, {pb.t0:.0f} K | upper stop at {pb.x_max:.2f} m")
+            if pb.insulation < 1.0 or pb.leak > 0 or pb.p_safe > 0:
+                st.caption(f"Conditions: insulation {pb.insulation * 100:.0f} %, ambient {pb.t_amb:.0f} K, "
+                           f"leak {pb.leak * 100:.1f} %/s per 100 kPa, safety limits "
+                           f"{pb.p_safe:.0f} kPa / {pb.t_safe:.0f} K.")
         p = missions.build_params(M, f, pw, du, k)
         errors, _ = check_params(p)
         if errors:
@@ -248,7 +305,9 @@ def page_missions():
         res = simulate(p, dt=sample_dt(p))
         with right:
             show_dashboard(("A", res))
-        _feedback(missions.evaluate(M, res), res)
+        ev = missions.evaluate(M, res)
+        _record(key, ev)
+        _feedback(ev, res)
     elif M.kind == "poly":
         with left:
             st.markdown("**Your control**")
@@ -258,7 +317,9 @@ def page_missions():
         res = polytropic.simulate_poly(polytropic.PolyParams(**{**M.base.__dict__, "n": n}))
         with right:
             show_dashboard(("A", res))
-        _feedback(missions.evaluate(M, res), res)
+        ev = missions.evaluate(M, res)
+        _record(key, ev)
+        _feedback(ev, res)
     else:  # irrigation
         with left:
             st.markdown("**Your design**")
@@ -270,7 +331,9 @@ def page_missions():
         run = irrigation.run(d)
         with right:
             components.html(irrigation_html.render_html(run), height=irrigation_html.HEIGHT, scrolling=False)
-        _feedback(irrigation.evaluate_run(run), run.res)
+        ev = irrigation.evaluate_run(run)
+        _record(key, ev)
+        _feedback(ev, run.res)
 
 
 def page_compare():
@@ -278,8 +341,8 @@ def page_compare():
     st.caption("Case A has a light load (piston floats: constant pressure). Case B has a heavy load "
                "(piston held: constant volume until the load pressure is reached).")
     a_col, b_col = st.columns(2)
-    defA = PistonParams(p0=200.0, t0=300.0, v0=0.01, f_applied=5000.0, schedule=[(2.0, 4.0)])
-    defB = PistonParams(p0=200.0, t0=300.0, v0=0.01, f_applied=20000.0, schedule=[(2.0, 4.0)])
+    defA = PistonParams(p0=200.0, t0=300.0, v0=0.01, f_applied=5000.0, schedule=[(2.0, 4.0)], p_safe=1500.0, t_safe=1200.0)
+    defB = PistonParams(p0=200.0, t0=300.0, v0=0.01, f_applied=20000.0, schedule=[(2.0, 4.0)], p_safe=1500.0, t_safe=1200.0)
     with a_col:
         st.subheader("Case A")
         pA = param_inputs("cmpA", defA)
@@ -410,15 +473,24 @@ def page_model():
 3. Piston motion is quasi-static; piston kinetic energy is neglected.
 4. Coulomb friction is dissipated in the walls, not in the gas; it widens the pressure band
    in which the piston stays stuck.
-5. No leakage; heat transfer is only the user-specified rate; ΔKE and ΔPE of the gas are negligible.
+5. ΔKE and ΔPE of the gas are negligible. The ideal device has no leak and perfect insulation, so the only
+   heat transfer is the user-specified rate. **Optional real-device effects** (all off by default):
+   * Gas choice: air, N₂, He, Ar, CO₂ or H₂, each with its own R and cv (cp = cv + R).
+   * Heat loss Q_loss = UA·(T − T_ambient)·Δt with UA = 0.010 kW/K × (1 − insulation quality).
+   * Leakage dm = m · λ · (P − P_atm)/100 kPa · Δt while P > P_atm. The leaked gas leaves at the cylinder
+     temperature and carries its internal energy cv·T·dm out with it (flow work neglected), so the
+     energy balance becomes Q − W − E_leak = ΔU.
+   * Safety limits: if P or T exceeds the limit the relief valve opens / the seals fail and the run ends.
 
 **Governing equations**  First Law Q − W = ΔU, ideal gas PV = mRT, U = m·cv·T,
 W = ∫P dV, and the piston force balance P_eq = P_atm + (m_p g + F)/A.
 
-**Numerical method**  Inside each regime the process is exactly constant-volume or
+**Numerical method**  (ideal device) Inside each regime the process is exactly constant-volume or
 constant-pressure, so the First Law integrates in closed form. Each time step is split at the
 exact instant the regime changes (piston reaches a stop, or the release pressure is reached).
-The result is independent of the time step, as the last validation check shows.
+The result is independent of the time step, as the last validation check shows. With heat loss
+switched on, each sample step uses a predictor-corrector (Heun) estimate of the loss, so the error
+falls as Δt² (validated against the exact exponential solution).
 
 **Spring-loaded piston**  A linear spring above the piston adds a resisting pressure
 P_b(V) = P_eq + β (V − V_s) with β = k/A², so in the spring region P rises linearly with V.
@@ -444,3 +516,4 @@ PAGES = {"Main Menu": page_menu, "Mission Mode": page_missions, "Free Play": pag
          "Polytropic Lab": page_poly, "Real-World: Solar Irrigator": page_irrigation,
          "Comparison Mode": page_compare, "Model & Validation": page_model}
 PAGES[st.session_state["mode"]]()
+_sidebar_progress()
