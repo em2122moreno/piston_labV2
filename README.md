@@ -39,3 +39,5 @@ streamlit run app.py
 * **Energy-flow (Sankey) diagram** of heat in, heat lost, work, internal energy and leaked energy.
 * **Controls**: play / pause, 0.5x-4x speed, step forward/back, scrub bar, and drag the piston to move through the run.
 * **Missions 7-9** (emergencies) with time limits; every mission awards a medal (gold >= 90, silver >= 75, bronze) shown in the sidebar.
+* **Lab-apparatus style readouts**: a pressure dial gauge (with the safety limit in red), temperature in K and degrees C, V/T, gas mass, and a live PV/(mT) = R check; labelled state 1 / state 2 on the P-V diagram.
+* **Data table and CSV download** of every run (Free Play and the heating missions), like a data-logging panel.

@@ -212,8 +212,28 @@ def page_free_play():
         st.subheader("Run summary")
         st.dataframe([{"Quantity": k, "Value": float(v)} for k, v in summary_rows(res).items()],
                      hide_index=True, use_container_width=True)
+        _data_tools(res, "fp")
         st.caption(f"Mass of {p.gas}: {res.mass:.4f} kg  |  load pressure P_eq = {p.p_eq:.1f} kPa  |  "
                    f"release band {p.p_dn:.1f}–{p.p_up:.1f} kPa")
+
+
+def _data_tools(res, key):
+    """Data table and CSV download of the run (like the data-logging panel of a lab apparatus)."""
+    import csv, io
+    n = len(res.t)
+    m = res.m_hist if getattr(res, "m_hist", None) is not None else [res.mass] * n
+    qh = res.Q_heater if getattr(res, "Q_heater", None) is not None else res.Q
+    ql = res.Q_loss if getattr(res, "Q_loss", None) is not None else [0.0] * n
+    cols = ["time [s]", "pressure [kPa]", "temperature [K]", "volume [m3]", "piston height [m]", "internal energy U [kJ]",
+            "net heat Q [kJ]", "work W [kJ]", "heater energy [kJ]", "heat lost [kJ]", "gas mass [kg]"]
+    rows = [[float(x[i]) for x in (res.t, res.P, res.T, res.V, res.x, res.U, res.Q, res.W, qh, ql, m)] for i in range(n)]
+    with st.expander("Data table and download (CSV)"):
+        step = max(1, n // 200)
+        st.dataframe([dict(zip(cols, r)) for r in rows[::step]], hide_index=True, use_container_width=True)
+        buf = io.StringIO()
+        w = csv.writer(buf); w.writerow(cols); w.writerows(rows)
+        st.download_button("Download full run data (CSV)", buf.getvalue(), file_name="piston_lab_run.csv",
+                           mime="text/csv", key=f"dl_{key}")
 
 
 def _medal(ev):
@@ -308,6 +328,7 @@ def page_missions():
         ev = missions.evaluate(M, res)
         _record(key, ev)
         _feedback(ev, res)
+        _data_tools(res, f"m_{key}")
     elif M.kind == "poly":
         with left:
             st.markdown("**Your control**")

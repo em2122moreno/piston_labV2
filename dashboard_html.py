@@ -20,7 +20,7 @@ MAX_POINTS = 600
 
 def height_for(n_cases):
     """Iframe height (px) that fits the dashboard for 1 or 2 cases."""
-    return 880 if n_cases == 1 else 1440
+    return 990 if n_cases == 1 else 1550
 
 
 def _pack(tag, res):
@@ -105,6 +105,10 @@ TEMPLATE = r"""<!doctype html>
   .alert { position:absolute; left:10px; right:10px; top:78px; z-index:5; display:none; padding:7px 10px;
            border-radius:10px; font-size:12px; line-height:1.35; color:#fee2e2; background:rgba(127,29,29,.88);
            border:1px solid #ef4444; box-shadow:0 4px 18px rgba(0,0,0,.45); }
+  .gauge-row { display:flex; gap:8px; align-items:stretch; margin-bottom:8px; }
+  .gauge-row canvas { flex:0 0 150px; width:150px; height:112px; }
+  .mini { flex:1; display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  .mini .stat { padding:4px 8px; } .mini .stat .v { font-size:15px; } .mini .stat .k { font-size:9.5px; }
   .hint { font-size:11px; color:var(--mute); margin:2px 4px 0; }
   .legend { display:flex; gap:14px; font-size:12px; color:var(--mute); margin:0 4px 4px; }
   .legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
@@ -208,6 +212,15 @@ cases.forEach((c, ci) => {
       <div class="stat"><div class="k">Temperature</div><div class="v"><span id="sT${ci}"></span><span class="u">K</span></div></div>
       <div class="stat"><div class="k">Volume</div><div class="v"><span id="sV${ci}"></span><span class="u">m³</span></div></div>
     </div>
+    <div class="gauge-row">
+      <canvas id="gd${ci}"></canvas>
+      <div class="mini">
+        <div class="stat"><div class="k">Temp. in Celsius</div><div class="v"><span id="mC${ci}"></span><span class="u">°C</span></div></div>
+        <div class="stat"><div class="k">Gas mass</div><div class="v"><span id="mM${ci}"></span><span class="u">g</span></div></div>
+        <div class="stat"><div class="k">V / T</div><div class="v"><span id="mVT${ci}"></span><span class="u">L/K</span></div></div>
+        <div class="stat"><div class="k">P V / (m T) = R</div><div class="v"><span id="mR${ci}"></span><span class="u" id="mRu${ci}"></span></div></div>
+      </div>
+    </div>
     <div class="alert" id="al${ci}"></div>
     <canvas id="pis${ci}" style="height:330px;cursor:grab;touch-action:none"></canvas>
     <div class="hint">Drag the piston up or down to scrub through the run.</div>
@@ -233,7 +246,7 @@ const CHARTS = [
 ];
 CHARTS.forEach(ch => {
   const card = document.createElement("div"); card.className = "card";
-  card.innerHTML = `<canvas id="ch${ch.id}" style="height:${multi ? 250 : 345}px;cursor:${ch.x === "t" ? "ew-resize" : "default"}"></canvas>`;
+  card.innerHTML = `<canvas id="ch${ch.id}" style="height:${multi ? 250 : 390}px;cursor:${ch.x === "t" ? "ew-resize" : "default"}"></canvas>`;
   chartsEl.appendChild(card);
   ch.cv = card.firstChild;
   ch.xr = ch.x === "t" ? [0, Ttotal] : rangeOf(cases.map(c => c.V));
@@ -454,9 +467,36 @@ function drawEnergy(c, ci, s) {
   g.strokeStyle = "rgba(255,255,255,.35)"; g.lineWidth = 1;
   g.beginPath(); g.moveTo(zero, 8); g.lineTo(zero, 12 + 3 * 25 - 6); g.stroke();
   g.fillStyle = "#8d9ab3"; g.textAlign = "left"; g.font = "11px system-ui";
-  const j = s.loc.f > 0.5 ? Math.min(s.loc.i + 1, c.t.length - 1) : s.loc.i;     // nearest stored sample
-  const resid = c.Q[j] - c.W[j] - c.El[j] - (c.U[j] - c.Uinit);
-  g.fillText(`kJ  |  Q − W${c.leak > 0 ? " − E_leak" : ""} − ΔU = ${resid.toExponential(1)} kJ   (max over run ${c.maxErr.toExponential(1)})`, 2, h - 8);
+  g.fillText(`kJ  |  Q − W${c.leak > 0 ? " − E_leak" : ""} − ΔU closes to ${c.maxErr.toExponential(1)} kJ`, 2, h - 8);
+}
+
+// ---------------------------------------------------------------- pressure dial gauge
+function niceCeil(v) { const e = Math.pow(10, Math.floor(Math.log10(v))), f = v / e; return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * e; }
+function drawGauge(c, ci, s) {
+  const cv = $("gd" + ci), g = cv._g, w = cv._w, h = cv._h;
+  g.clearRect(0, 0, w, h);
+  const pmax = Math.max(...c.P), top = niceCeil(Math.max(pmax * 1.1, c.psafe > 0 ? Math.min(c.psafe * 1.05, 3 * pmax) : 0));
+  const cx = w / 2, cy = h * 0.62, r = Math.min(w / 2 - 6, h * 0.58), a0 = Math.PI * 0.8, a1 = Math.PI * 2.2;   // 252-degree sweep
+  const ang = v => a0 + (a1 - a0) * clamp(v / top, 0, 1);
+  g.lineCap = "butt";
+  g.lineWidth = 8; g.strokeStyle = "rgba(255,255,255,.10)"; g.beginPath(); g.arc(cx, cy, r, a0, a1); g.stroke();
+  const frac = s.P / top, col = c.psafe > 0 && s.P > c.psafe ? "#ef4444" : "#60a5fa";
+  g.strokeStyle = col; g.beginPath(); g.arc(cx, cy, r, a0, ang(s.P)); g.stroke();
+  if (c.psafe > 0 && c.psafe < top) { g.strokeStyle = "rgba(239,68,68,.9)"; g.lineWidth = 3; g.beginPath(); g.arc(cx, cy, r + 7, ang(c.psafe), a1); g.stroke(); }
+  g.font = "9.5px system-ui"; g.fillStyle = "#8d9ab3"; g.textAlign = "center"; g.textBaseline = "middle";
+  const nt = 5;
+  for (let k = 0; k <= nt; k++) {
+    const a = a0 + (a1 - a0) * k / nt, x1 = cx + Math.cos(a) * (r - 6), y1 = cy + Math.sin(a) * (r - 6), x2 = cx + Math.cos(a) * (r - 12), y2 = cy + Math.sin(a) * (r - 12);
+    g.strokeStyle = "rgba(255,255,255,.35)"; g.lineWidth = 1; g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
+    g.fillText(String(Math.round(top * k / nt)), cx + Math.cos(a) * (r - 21), cy + Math.sin(a) * (r - 21));
+  }
+  const a = ang(s.P);                                                   // needle
+  g.strokeStyle = "#fb923c"; g.lineWidth = 2.4; g.lineCap = "round";
+  g.beginPath(); g.moveTo(cx, cy); g.lineTo(cx + Math.cos(a) * (r - 9), cy + Math.sin(a) * (r - 9)); g.stroke();
+  g.fillStyle = "#fb923c"; g.beginPath(); g.arc(cx, cy, 4, 0, 6.283); g.fill();
+  g.fillStyle = "#e6eaf2"; g.font = "600 12px system-ui"; g.textAlign = "center"; g.textBaseline = "alphabetic";
+  g.fillText(fmt(s.P, 1) + " kPa", cx, cy + r * 0.62);
+  g.fillStyle = "#8d9ab3"; g.font = "9.5px system-ui"; g.fillText("absolute", cx, cy + r * 0.62 + 10);
 }
 
 // ---------------------------------------------------------------- energy-flow (Sankey) diagram
@@ -568,6 +608,13 @@ function drawChart(ch, states, tNow) {
     g.beginPath(); g.arc(X(nowPt[0]), Y(nowPt[1]), 4.5, 0, 6.283); g.fill(); g.shadowBlur = 0;
     g.strokeStyle = "#0b1220"; g.lineWidth = 1.5; g.stroke();
   });
+  if (ch.x === "V" && !multi) {                                       // labelled states on the P-V diagram
+    const c = cases[0], s = states[0];
+    g.font = "600 11px system-ui"; g.textAlign = "left"; g.textBaseline = "bottom";
+    g.fillStyle = "#fbbf24"; g.beginPath(); g.arc(X(c.V[0]), Y(c.P[0]), 3.5, 0, 6.283); g.fill();
+    g.fillText("1 start", X(c.V[0]) + 7, Y(c.P[0]) - 5);
+    if (s.t > 1e-9) { g.fillStyle = "#e2e8f0"; g.fillText(`2 now (${fmt(s.V, 4)} m³, ${fmt(s.P, 0)} kPa)`, Math.min(X(s.V) + 7, w - PAD.r - 150), Y(s.P) - 8); }
+  }
   if (ch.x === "t") {                                                 // playhead
     g.strokeStyle = "rgba(255,255,255,.28)"; g.lineWidth = 1; g.setLineDash([3, 3]);
     g.beginPath(); g.moveTo(X(tNow), PAD.t); g.lineTo(X(tNow), PAD.t + ph); g.stroke(); g.setLineDash([]);
@@ -580,6 +627,13 @@ function updateStats(ci, s) {
   $("sP" + ci).textContent = fmt(s.P, 1);
   $("sT" + ci).textContent = fmt(s.T, 1);
   $("sV" + ci).textContent = fmt(s.V, 4);
+  const cc = cases[ci], Rg = 8.314 / cc.mw;
+  $("mC" + ci).textContent = fmt(s.T - 273.15, 1);
+  $("mM" + ci).textContent = fmt(s.m * 1000, 2);
+  $("mVT" + ci).textContent = fmt(s.V * 1000 / s.T, 4);
+  const Rn = s.P * s.V / (s.m * s.T);
+  $("mR" + ci).textContent = fmt(Rn, 4);
+  $("mRu" + ci).textContent = Math.abs(Rn / Rg - 1) < 1e-4 ? "✓" : "";
   const pill = $("pill" + ci);
   pill.textContent = s.reg; pill.style.color = regColor(s.reg);
   const ev = cases[ci].events.filter(e => s.t >= e[0] - 1e-9), al = $("al" + ci);
@@ -590,7 +644,7 @@ function render(now, dt) {
   const states = cases.map(c => state(c, tNow));
   cases.forEach((c, ci) => {
     drawPiston(c, ci, states[ci], dt, now);
-    if (dirty) { drawEnergy(c, ci, states[ci]); drawFlow(c, ci, states[ci]); updateStats(ci, states[ci]); }
+    if (dirty) { drawEnergy(c, ci, states[ci]); drawFlow(c, ci, states[ci]); drawGauge(c, ci, states[ci]); updateStats(ci, states[ci]); }
   });
   if (dirty) {
     CHARTS.forEach(ch => drawChart(ch, states, tNow));
